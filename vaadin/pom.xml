@@ -4,7 +4,7 @@
     <!-- Project from https://start.vaadin.com/02dfdab1-269d-4b72-a7a5-ffb75854e5cc -->
     <groupId>io.moscait</groupId>
     <artifactId>baked-pasta-console</artifactId>
-    <version>0.2.3</version>
+    <version>0.2.4</version>
     <packaging>jar</packaging>
     
     <properties>
