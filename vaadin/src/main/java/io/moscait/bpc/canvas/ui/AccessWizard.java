@@ -306,10 +306,14 @@ public class AccessWizard extends Dialog {
                     w.interceptHost = v;
                 });
         ih.addClassName("mono");
-        body.add(grid2(system, svc, ih, port("Intercept Port", w.interceptPort, "interceptPort", v -> {
-            touch("interceptPort");
-            w.interceptPort = v;
-        })));
+        if (t.zitiNative()) {
+            body.add(grid2(system, svc));
+        } else {
+            body.add(grid2(system, svc, ih, port("Intercept Port", w.interceptPort, "interceptPort", v -> {
+                touch("interceptPort");
+                w.interceptPort = v;
+            })));
+        }
         if (step == 0) {
             system.focus();
         }
