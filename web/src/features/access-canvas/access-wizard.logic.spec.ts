@@ -262,4 +262,31 @@ describe('access-wizard.logic', () => {
     expect(hostsFor(after, after.services.find((s) => s.id === 's1')!).map((h) => h.id)).toEqual(['i1']);
     expect(dialFor(after, after.identities.find((i) => i.id === 'i2')!, after.services.find((s) => s.id === 's1')!).length).toBe(1);
   });
+
+  it('sets up zssh with an identity-bound host config and no intercept', () => {
+    const w = blankInput('zssh', 'build-box');
+    w.newUserName = 'jdoe-laptop';
+    w.interceptHost = '';
+    expect(validate(model(), w)).toEqual([]);
+    const p = plan(model(), w, ids());
+    expect(p.ops.some((o) => o.op === 'createConfig' && o.config.type === 'intercept.v1')).toBe(false);
+    const host = findOp(p.ops, 'createConfig', (o) => o.config.type === 'host.v1');
+    expect(host.config.data).toEqual({
+      protocol: 'tcp',
+      address: '127.0.0.1',
+      port: 22,
+      listenOptions: { bindUsingEdgeIdentity: true },
+    });
+    const svcOp = findOp(p.ops, 'createService');
+    expect(svcOp.service.name).toBe('build-box-zssh');
+    expect(svcOp.service.configs).toEqual([host.config.id]);
+    const after = applyOps(clone(model()), p.ops);
+    const svc = after.services.find((s) => s.name === 'build-box-zssh')!;
+    expect(hostsFor(after, svc).map((h) => h.name)).toEqual(['build-box']);
+    const u = after.identities.find((i) => i.name === 'jdoe-laptop')!;
+    expect(dialFor(after, u, svc).map((x) => x.name)).toEqual(['build-box-zssh-dial']);
+    expect(p.next.join('\n')).toContain('zssh -c jdoe-laptop.json -s build-box-zssh');
+    expect(p.next.join('\n')).toContain('@build-box');
+    expect(p.summary).not.toContain('build-box.ziti');
+  });
 });

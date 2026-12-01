@@ -13,6 +13,11 @@ export interface ServiceTemplate {
   users: string[];
   interceptTld?: string;
   note?: string;
+  /**
+   * Users reach it with a Ziti-native client (e.g. zssh) that dials the service by the hosting identity's name,
+   * so no intercept.v1 is created and host.v1 binds with the edge identity (addressable terminators).
+   */
+  zitiNative?: boolean;
 }
 
 export const SERVICE_TEMPLATES: ServiceTemplate[] = [
@@ -24,6 +29,18 @@ export const SERVICE_TEMPLATES: ServiceTemplate[] = [
     port: 22,
     protocols: ['tcp'],
     users: ['it-admins', 'developers', 'sre'],
+  },
+  {
+    id: 'zssh',
+    label: 'zssh (Ziti-native SSH)',
+    group: 'Remote access',
+    slug: 'zssh',
+    port: 22,
+    protocols: ['tcp'],
+    users: ['it-admins', 'developers', 'sre'],
+    zitiNative: true,
+    note:
+      "zssh dials the service by the server identity's name, so the host config binds with the edge identity and no intercept address is needed. Users need the zssh client and an enrolled identity file.",
   },
   {
     id: 'rdp',
@@ -356,9 +373,11 @@ export function validate(m: AcModel, w: WizardInput): WizardCheck[] {
       });
     }
   }
-  if (!w.interceptHost.trim() || /\s/.test(w.interceptHost))
-    out.push({ field: 'interceptHost', message: 'Enter a hostname or IP address users will connect to.' });
-  if (!validPort(w.interceptPort)) out.push({ field: 'interceptPort', message: 'Ports are 1 to 65535.' });
+  if (!templateById(w.templateId).zitiNative) {
+    if (!w.interceptHost.trim() || /\s/.test(w.interceptHost))
+      out.push({ field: 'interceptHost', message: 'Enter a hostname or IP address users will connect to.' });
+    if (!validPort(w.interceptPort)) out.push({ field: 'interceptPort', message: 'Ports are 1 to 65535.' });
+  }
   if (!w.hostAddress.trim() || /\s/.test(w.hostAddress))
     out.push({ field: 'hostAddress', message: 'Enter the address the server listens on.' });
   if (!validPort(w.hostPort)) out.push({ field: 'hostPort', message: 'Ports are 1 to 65535.' });
@@ -423,6 +442,8 @@ export function plan(m: AcModel, w: WizardInput, newId: () => string): WizardPla
   const svc = w.serviceName;
   const reuse = !!w.reuseExisting;
   const port = (p: number) => ({ low: p, high: p });
+  const t = templateById(w.templateId);
+  const native = !!t.zitiNative;
 
   const existingIntercept = reuse ? byNameCI(m.configs, `${svc}.intercept.v1`) : undefined;
   const existingHostCfg = reuse ? byNameCI(m.configs, `${svc}.host.v1`) : undefined;
@@ -437,24 +458,33 @@ export function plan(m: AcModel, w: WizardInput, newId: () => string): WizardPla
     id: newId(),
     name: `${svc}.host.v1`,
     type: 'host.v1',
-    data: { protocol: w.protocols[0], address: w.hostAddress.trim(), port: w.hostPort },
+    data: {
+      protocol: w.protocols[0],
+      address: w.hostAddress.trim(),
+      port: w.hostPort,
+      ...(native ? { listenOptions: { bindUsingEdgeIdentity: true } } : {}),
+    },
     existingId: existingHostCfg?.id,
   };
-  ops.push({ op: 'createConfig', config: intercept }, { op: 'createConfig', config: host });
-  items.push({
-    what: 'Config (intercept.v1)',
-    name: intercept.name,
-    detail: `users connect to ${w.interceptHost}:${w.interceptPort}`,
-    existing: !!existingIntercept,
-  });
+  if (!native) {
+    ops.push({ op: 'createConfig', config: intercept });
+    items.push({
+      what: 'Config (intercept.v1)',
+      name: intercept.name,
+      detail: `users connect to ${w.interceptHost}:${w.interceptPort}`,
+      existing: !!existingIntercept,
+    });
+  }
+  ops.push({ op: 'createConfig', config: host });
   items.push({
     what: 'Config (host.v1)',
     name: host.name,
-    detail: `forwarded to ${w.hostAddress}:${w.hostPort} on the hosting identity`,
+    detail: native
+      ? `forwarded to ${w.hostAddress}:${w.hostPort}, bound under the hosting identity's name`
+      : `forwarded to ${w.hostAddress}:${w.hostPort} on the hosting identity`,
     existing: !!existingHostCfg,
   });
 
-  const t = templateById(w.templateId);
   const existingSvc = reuse ? byNameCI(m.services, svc) : undefined;
   const svcAttrs = existingSvc ? [...new Set([...existingSvc.attrs, svc])] : [svc];
   const svcId = newId();
@@ -464,7 +494,7 @@ export function plan(m: AcModel, w: WizardInput, newId: () => string): WizardPla
       id: svcId,
       name: svc,
       attrs: svcAttrs,
-      configs: [intercept.id, host.id],
+      configs: native ? [host.id] : [intercept.id, host.id],
       encryptionRequired: true,
       terminatorStrategy: 'smartrouting',
       existingId: existingSvc?.id,
@@ -639,12 +669,27 @@ export function plan(m: AcModel, w: WizardInput, newId: () => string): WizardPla
         `sudo ziti-edge-tunnel enroll --jwt ${w.hostName}.jwt --identity /opt/openziti/etc/identities/${w.hostName}.json, then restart ziti-edge-tunnel.`,
     );
   }
-  if (w.userMode === 'new' && w.newUserName && !sameNewIdentity) {
-    next.push(`Enroll ${w.newUserName} in Ziti Desktop Edge (or another tunneler) on that user's device with its token.`);
+  if (native) {
+    const user = w.userMode === 'new' && w.newUserName ? w.newUserName : '<user-identity>';
+    if (w.hostMode === 'existing') {
+      next.push(`Make sure ${hostLabel} runs a tunneler that hosts services, e.g. ziti-edge-tunnel run-host.`);
+    }
+    next.push(
+      `On each user's computer, enroll their identity to a file: ziti edge enroll --jwt ${user}.jwt --out ${user}.json ` +
+        `(zssh needs the identity file; Ziti Desktop Edge does not provide one).`,
+    );
+    next.push(
+      `Connect with zssh -c ${user}.json -s ${svc} -i ~/.ssh/id_ed25519 <login>@${hostLabel}; ` +
+        `the target after @ is the hosting identity's name, and sshd on ${w.hostAddress}:${w.hostPort} still checks the login.`,
+    );
+  } else {
+    if (w.userMode === 'new' && w.newUserName && !sameNewIdentity) {
+      next.push(`Enroll ${w.newUserName} in Ziti Desktop Edge (or another tunneler) on that user's device with its token.`);
+    }
+    next.push(
+      `Users connect to ${w.interceptHost}:${w.interceptPort} with their usual client; Ziti carries it to ${w.hostAddress}:${w.hostPort} on ${hostLabel}.`,
+    );
   }
-  next.push(
-    `Users connect to ${w.interceptHost}:${w.interceptPort} with their usual client; Ziti carries it to ${w.hostAddress}:${w.hostPort} on ${hostLabel}.`,
-  );
 
   const who = [...users, ...already];
   const created = ops.flatMap((o) => (o.op === 'createIdentity' ? [o.identity.name] : []));
@@ -663,7 +708,7 @@ export function plan(m: AcModel, w: WizardInput, newId: () => string): WizardPla
     updated,
     title: `Set up ${svc} for #${w.usersAttr}`,
     summary:
-      `${t.label} on ${hostLabel}, reachable at ${w.interceptHost}:${w.interceptPort} by #${w.usersAttr}` +
+      `${t.label} on ${hostLabel}, reachable ${native ? `with zssh at <login>@${hostLabel}` : `at ${w.interceptHost}:${w.interceptPort}`} by #${w.usersAttr}` +
       (who.length ? ` (${who.slice(0, 3).join(', ')}${who.length > 3 ? ` and ${who.length - 3} more` : ''})` : ' (nobody has it yet)') +
       '.',
   };

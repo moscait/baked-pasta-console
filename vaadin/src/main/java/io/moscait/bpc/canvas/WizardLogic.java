@@ -34,13 +34,28 @@ public final class WizardLogic {
     private WizardLogic() {
     }
 
+    /**
+     * A service template. {@code zitiNative} marks services reached with a Ziti-native client (e.g. zssh) that dials
+     * the service by the hosting identity's name, so no intercept.v1 is created and host.v1 binds with the edge
+     * identity (addressable terminators).
+     */
     public record Template(String id, String label, String group, String slug, int port, List<String> protocols,
-            List<String> users, String interceptTld, String note) {
+            List<String> users, String interceptTld, String note, boolean zitiNative) {
+
+        public Template(String id, String label, String group, String slug, int port, List<String> protocols,
+                List<String> users, String interceptTld, String note) {
+            this(id, label, group, slug, port, protocols, users, interceptTld, note, false);
+        }
     }
 
     public static final List<Template> TEMPLATES = List.of(
             new Template("ssh", "SSH (remote shell)", "Remote access", "ssh", 22, List.of("tcp"),
                     List.of("it-admins", "developers", "sre"), null, null),
+            new Template("zssh", "zssh (Ziti-native SSH)", "Remote access", "zssh", 22, List.of("tcp"),
+                    List.of("it-admins", "developers", "sre"), null,
+                    "zssh dials the service by the server identity's name, so the host config binds with the edge identity"
+                            + " and no intercept address is needed. Users need the zssh client and an enrolled identity file.",
+                    true),
             new Template("rdp", "Remote Desktop (RDP)", "Remote access", "rdp", 3389, List.of("tcp"),
                     List.of("it-admins", "support", "employees"), null, null),
             new Template("vnc", "VNC screen sharing", "Remote access", "vnc", 5900, List.of("tcp"),
@@ -253,11 +268,13 @@ public final class WizardLogic {
                         + ". Choose a different name or click \"Update existing resources\"."));
             }
         }
-        if (w.interceptHost == null || w.interceptHost.isBlank() || w.interceptHost.matches(".*\\s.*")) {
-            out.add(new Check("interceptHost", "Enter a hostname or IP address users will connect to."));
-        }
-        if (!validPort(w.interceptPort)) {
-            out.add(new Check("interceptPort", "Ports are 1 to 65535."));
+        if (!template(w.templateId).zitiNative()) {
+            if (w.interceptHost == null || w.interceptHost.isBlank() || w.interceptHost.matches(".*\\s.*")) {
+                out.add(new Check("interceptHost", "Enter a hostname or IP address users will connect to."));
+            }
+            if (!validPort(w.interceptPort)) {
+                out.add(new Check("interceptPort", "Ports are 1 to 65535."));
+            }
         }
         if (w.hostAddress == null || w.hostAddress.isBlank() || w.hostAddress.matches(".*\\s.*")) {
             out.add(new Check("hostAddress", "Enter the address the server listens on."));
@@ -317,6 +334,8 @@ public final class WizardLogic {
         List<Item> items = new ArrayList<>();
         String svc = w.serviceName;
         boolean reuse = w.reuseExisting;
+        Template t = template(w.templateId);
+        boolean nativeClient = t.zitiNative();
 
         var existingIntercept = reuse ? byName(m.configs, c -> c.name, svc + ".intercept.v1") : null;
         var existingHostCfg = reuse ? byName(m.configs, c -> c.name, svc + ".host.v1") : null;
@@ -324,21 +343,27 @@ public final class WizardLogic {
                 Json.map("protocols", new ArrayList<>(w.protocols), "addresses", List.of(w.interceptHost.trim()),
                         "portRanges", List.of(Json.map("low", w.interceptPort, "high", w.interceptPort))));
         intercept.existingId = existingIntercept == null ? null : existingIntercept.id;
-        AcNewConfig host = new AcNewConfig(newId.get(), svc + ".host.v1", "host.v1",
-                Json.map("protocol", w.protocols.getFirst(), "address", w.hostAddress.trim(), "port", w.hostPort));
+        var hostData = Json.map("protocol", w.protocols.getFirst(), "address", w.hostAddress.trim(), "port", w.hostPort);
+        if (nativeClient) {
+            hostData.put("listenOptions", Json.map("bindUsingEdgeIdentity", true));
+        }
+        AcNewConfig host = new AcNewConfig(newId.get(), svc + ".host.v1", "host.v1", hostData);
         host.existingId = existingHostCfg == null ? null : existingHostCfg.id;
-        ops.add(new CreateConfig(intercept));
+        if (!nativeClient) {
+            ops.add(new CreateConfig(intercept));
+            items.add(new Item("Config (intercept.v1)", intercept.name,
+                    "users connect to " + w.interceptHost + ":" + w.interceptPort, existingIntercept != null));
+        }
         ops.add(new CreateConfig(host));
-        items.add(new Item("Config (intercept.v1)", intercept.name,
-                "users connect to " + w.interceptHost + ":" + w.interceptPort, existingIntercept != null));
-        items.add(new Item("Config (host.v1)", host.name,
-                "forwarded to " + w.hostAddress + ":" + w.hostPort + " on the hosting identity", existingHostCfg != null));
+        items.add(new Item("Config (host.v1)", host.name, nativeClient
+                ? "forwarded to " + w.hostAddress + ":" + w.hostPort + ", bound under the hosting identity's name"
+                : "forwarded to " + w.hostAddress + ":" + w.hostPort + " on the hosting identity", existingHostCfg != null));
 
-        Template t = template(w.templateId);
         AcService existingSvc = reuse ? byName(m.services, s -> s.name, svc) : null;
         List<String> svcAttrs = existingSvc != null ? union(existingSvc.attrs, List.of(svc)) : List.of(svc);
         String svcId = newId.get();
-        AcNewService ns = new AcNewService(svcId, svc, svcAttrs, List.of(intercept.id, host.id), true, "smartrouting");
+        AcNewService ns = new AcNewService(svcId, svc, svcAttrs,
+                nativeClient ? List.of(host.id) : List.of(intercept.id, host.id), true, "smartrouting");
         ns.existingId = existingSvc == null ? null : existingSvc.id;
         ops.add(new CreateService(ns));
         items.add(new Item("Service", svc, "role attributes " + String.join(", ", hashed(svcAttrs)), existingSvc != null));
@@ -432,11 +457,23 @@ public final class WizardLogic {
                     + " → Token): sudo ziti-edge-tunnel enroll --jwt " + w.hostName + ".jwt --identity /opt/openziti/etc/identities/"
                     + w.hostName + ".json, then restart ziti-edge-tunnel.");
         }
-        if (w.userMode.equals("new") && !w.newUserName.isEmpty() && !sameNew) {
-            next.add("Enroll " + w.newUserName + " in Ziti Desktop Edge (or another tunneler) on that user's device with its token.");
+        if (nativeClient) {
+            String user = w.userMode.equals("new") && !w.newUserName.isEmpty() ? w.newUserName : "<user-identity>";
+            if (w.hostMode.equals("existing")) {
+                next.add("Make sure " + hostLabel + " runs a tunneler that hosts services, e.g. ziti-edge-tunnel run-host.");
+            }
+            next.add("On each user's computer, enroll their identity to a file: ziti edge enroll --jwt " + user + ".jwt --out "
+                    + user + ".json (zssh needs the identity file; Ziti Desktop Edge does not provide one).");
+            next.add("Connect with zssh -c " + user + ".json -s " + svc + " -i ~/.ssh/id_ed25519 <login>@" + hostLabel
+                    + "; the target after @ is the hosting identity's name, and sshd on " + w.hostAddress + ":" + w.hostPort
+                    + " still checks the login.");
+        } else {
+            if (w.userMode.equals("new") && !w.newUserName.isEmpty() && !sameNew) {
+                next.add("Enroll " + w.newUserName + " in Ziti Desktop Edge (or another tunneler) on that user's device with its token.");
+            }
+            next.add("Users connect to " + w.interceptHost + ":" + w.interceptPort + " with their usual client; Ziti carries it to "
+                    + w.hostAddress + ":" + w.hostPort + " on " + hostLabel + ".");
         }
-        next.add("Users connect to " + w.interceptHost + ":" + w.interceptPort + " with their usual client; Ziti carries it to "
-                + w.hostAddress + ":" + w.hostPort + " on " + hostLabel + ".");
 
         List<String> who = new ArrayList<>(users);
         who.addAll(already);
@@ -450,7 +487,9 @@ public final class WizardLogic {
                 : " (" + String.join(", ", who.subList(0, Math.min(3, who.size())))
                         + (who.size() > 3 ? " and " + (who.size() - 3) + " more" : "") + ")";
         return new Plan(ops, items, "Set up " + svc + " for #" + w.usersAttr,
-                t.label() + " on " + hostLabel + ", reachable at " + w.interceptHost + ":" + w.interceptPort + " by #"
+                t.label() + " on " + hostLabel + ", reachable "
+                        + (nativeClient ? "with zssh at <login>@" + hostLabel : "at " + w.interceptHost + ":" + w.interceptPort)
+                        + " by #"
                         + w.usersAttr + whoText + ".",
                 next, created, updated);
     }

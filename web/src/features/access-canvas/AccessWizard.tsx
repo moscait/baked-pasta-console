@@ -333,6 +333,8 @@ export const AccessWizard: React.FC<AccessWizardProps> = ({ open, model, newId =
                 )}
               </label>
 
+              {!template.zitiNative && (
+                <>
               <label className="block space-y-1 text-xs font-medium">
                 <span>Users connect to (intercept address)</span>
                 <input
@@ -362,6 +364,8 @@ export const AccessWizard: React.FC<AccessWizardProps> = ({ open, model, newId =
                   <span className="block text-xs text-[var(--ac-bad)]">{errorFor('interceptPort')}</span>
                 )}
               </label>
+                </>
+              )}
             </div>
 
             {serviceConflicts.length > 0 && !w.reuseExisting && (
