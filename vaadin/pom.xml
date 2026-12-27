@@ -9,13 +9,13 @@
     
     <properties>
         <java.version>25</java.version>
-        <vaadin.version>25.3.6</vaadin.version>
+        <vaadin.version>25.4.1</vaadin.version>
     </properties>
     
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.2.0</version>
+        <version>4.2.1</version>
         <relativePath/>
     </parent>
     
@@ -50,7 +50,7 @@
         <dependency>
             <groupId>com.google.zxing</groupId>
             <artifactId>core</artifactId>
-            <version>3.5.4</version>
+            <version>3.6.0</version>
         </dependency>
         <!-- YAML parsing/emitting for the Config Builder (version managed by Spring Boot) -->
         <dependency>
